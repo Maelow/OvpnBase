@@ -585,7 +585,7 @@ $xaml = @'
                   <TextBlock Text="Назва підключення (FRIENDLY_NAME)" Style="{StaticResource Lbl}" Margin="0,10,0,4"/><TextBox x:Name="TbFriendly"/>
                   <CheckBox x:Name="CbReadme" Content="Додати в архіви інструкцію для користувачів (README-Windows / README-macOS)" Margin="0,12,0,4"/>
                   <TextBlock Text="Адреса Zero Trust порталу для інструкції (необов'язково)" Style="{StaticResource Lbl}" Margin="0,6,0,4"/><TextBox x:Name="TbPortal" IsEnabled="False"/>
-                  <CheckBox x:Name="CbModern" Content="Модернізувати профіль (remote-cert-tls, verify-x509-name, data-ciphers, tls-version-min 1.2)" IsChecked="True" Margin="0,12,0,4"/>
+                  <CheckBox x:Name="CbModern" Content="Модернізувати профіль (remote-cert-tls, verify-x509-name, data-ciphers/cipher AES-256-GCM, tls-version-min 1.2)" IsChecked="True" Margin="0,12,0,4"/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -707,6 +707,8 @@ $xaml = @'
                 <WrapPanel>
                   <Button x:Name="BtnPreview" Content="Переглянути зміни" Margin="0,0,8,8"/>
                   <Button x:Name="BtnRun" Content="Виконати" Style="{StaticResource Primary}" IsEnabled="False" Margin="0,0,8,8"/>
+                  <Button x:Name="BtnProfileRebuild" Content="Перегенерувати профілі й архіви без змін сервера" Margin="0,0,8,8"
+                          ToolTip="Використати вже наявні чинні сертифікати. Сервер, PPP-користувачі, firewall і scheduler не змінюються."/>
                   <Button x:Name="BtnOpenOut" Content="Відкрити теку" Margin="0,0,8,8"/>
                 </WrapPanel>
               </StackPanel>
@@ -1010,7 +1012,7 @@ function Show-Confirm([string]$Title, [string]$Text, [string]$OkText = 'Підт
 }
 
 # ====================================================================== background tasks
-$script:BusyControls = @('BtnSetupPreview', 'BtnSetupPort', 'BtnConnect', 'BtnDiagRefresh', 'BtnPreview', 'BtnRun', 'BtnCertRevoke', 'BtnCertRemove', 'BtnSrvEnable', 'BtnSrvDisable', 'BtnSrvRemovePort', 'BtnSchedRemove', 'BtnSuggestPort')
+$script:BusyControls = @('BtnSetupPreview', 'BtnSetupPort', 'BtnConnect', 'BtnDiagRefresh', 'BtnPreview', 'BtnRun', 'BtnProfileRebuild', 'BtnCertRevoke', 'BtnCertRemove', 'BtnSrvEnable', 'BtnSrvDisable', 'BtnSrvRemovePort', 'BtnSchedRemove', 'BtnSuggestPort')
 
 function Set-Busy([bool]$On, [string]$Text = '') {
     $script:Busy = $On
@@ -1637,6 +1639,34 @@ $ui.BtnRun.Add_Click({
                 Start-Process explorer.exe (Get-OutDir)
             }
         }
+    })
+
+$ui.BtnProfileRebuild.Add_Click({
+       if (-not $script:State) { Show-Error 'Спочатку підключіться до роутера.'; return }
+       if ($ui.PbKey1.Password -ne $ui.PbKey2.Password) { Show-Error 'Паскей ключа і підтвердження не збігаються.'; return }
+       if ($ui.PbArc1.Password -ne $ui.PbArc2.Password) { Show-Error 'Пароль архіву і підтвердження не збігаються.'; return }
+       $P = Get-UiParams
+       $errs = @(Test-OvpnProfileRebuildParams -State $script:State -P $P)
+       if ($errs.Count) { Show-Error ("Перегенерація неможлива:`n`n - " + ($errs -join "`n - ")); return }
+       $plan = Get-OvpnProfileRebuildPlan -State $script:State -P $P
+       if (-not (Show-Confirm 'Перегенерувати профілі й архіви?' ($plan -join "`r`n") 'Перегенерувати')) { return }
+       Reset-Steps
+       Write-OvpnLog -Level STEP "=== Перегенерація профілів та архівів: $($P.Year) ==="
+       Start-RouterJob -Title "Профілі й архіви $($P.Year)" -Op '$opResult = Invoke-OvpnProfileRebuild -Connection $c -P $A.P' -Extra @{ P = $P } -OnDone {
+           param($o, $e)
+           if ($e) {
+               foreach ($s in @($script:Steps)) { if ($s.Status -eq 'RUN') { Update-Step ([pscustomobject]@{ Key = $s.Key; Status = 'fail'; Detail = (Get-InnerMessage $e) }) } }
+               Show-Error ("Перегенерацію зупинено:`n`n" + (Get-InnerMessage $e) + "`n`nСервер і його параметри не змінювалися.")
+               return
+           }
+           [void](Complete-RouterJob $o $null)
+           $files = @($o['OpResult']['Files'])
+           Write-OvpnLog -Level OK "=== Перегенеровано $($files.Count) файлів у $($P.OutDir) ==="
+           $txt = "Створено/оновлено профілі та архіви для наявного сертифіката $($o['OpResult']['Certificate']):`r`n" +
+               (($files | ForEach-Object { '  ' + $_ }) -join "`r`n") +
+               "`r`n`r`nСервер, PPP-користувачі, firewall і scheduler не змінювалися."
+           if (Show-Confirm 'Готово' $txt 'Відкрити теку') { Start-Process explorer.exe $P.OutDir }
+       }
     })
 
 $ui.BtnOpenOut.Add_Click({ $d = Get-OutDir; if (-not (Test-Path $d)) { $d = Join-Path $Root 'out' }; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe $d })

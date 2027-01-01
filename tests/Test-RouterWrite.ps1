@@ -118,7 +118,7 @@ try {
     $x = Join-Path $tmp 'x-radius'
     [void](Invoke-SevenZip -Exe $sz.Exe -Arguments @('x', "-p$($P.ArchivePass)", "-o$x", '-y', '--', (Join-Path $P.OutDir "VPN-$year.exe")) -WorkDir $tmp)
     $prof = Get-Content (Join-Path $x "VPN-$year-Windows.ovpn") -Raw
-    Assert ($prof -match "remote vpn\.example\.com $($src['port'])" -and $prof -match 'verify-x509-name' -and $prof -match 'BEGIN ENCRYPTED PRIVATE KEY') 'SFX: профіль з правильним remote/портом і зашифрованим ключем'
+    Assert ($prof -match "remote vpn\.example\.com $($src['port'])" -and $prof -match 'verify-x509-name' -and $prof -match 'data-ciphers AES-256-GCM' -and $prof -match 'cipher AES-256-GCM' -and $prof -notmatch 'BF-CBC' -and $prof -match 'BEGIN ENCRYPTED PRIVATE KEY') 'SFX: профіль з правильним remote/портом, явним AES-256-GCM і зашифрованим ключем'
     Assert (Test-Path (Join-Path $x 'README-Windows.txt')) 'SFX: README (IncludeReadme=true)'
     Assert ((Get-RosFirst $c '/interface/ovpn-server/server/print' -Query "?name=$tag-srv") -eq $null) 'паралельний сервер НЕ створено (порт не змінювався)'
 

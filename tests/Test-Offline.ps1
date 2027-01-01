@@ -45,11 +45,42 @@ foreach ($pl in 'Windows', 'macOS') {
     [IO.File]::WriteAllText((Join-Path $prof "VPN-TEST-$pl.ovpn"), $t)
     Assert ($t -match 'remote vpn\.example\.com 41663' -and $t -match 'remote vpn2\.example\.com 41663') "$pl : remote хости з портом"
     Assert ($t -match 'route 10\.10\.1\.0 255\.255\.255\.0' -and $t -match 'route 10\.10\.2\.0 255\.255\.255\.0') "$pl : маршрути"
-    Assert ($t -match 'remote-cert-tls server' -and $t -match 'verify-x509-name OVPN-SRV-TEST name' -and $t -notmatch 'ns-cert-type') "$pl : сучасні опції"
+    Assert ($t -match 'remote-cert-tls server' -and $t -match 'verify-x509-name OVPN-SRV-TEST name' -and $t -match 'data-ciphers AES-256-GCM' -and $t -match 'cipher AES-256-GCM' -and $t -notmatch 'ns-cert-type|BF-CBC') "$pl : сучасні опції та явний AES-256-GCM для сумісності"
     Assert ($t -match 'BEGIN ENCRYPTED PRIVATE KEY') "$pl : ключ зашифрований"
     if ($pl -eq 'Windows') { Assert ($t -match 'route-method exe' -and $t -match "`r`n") 'Windows: route-method + CRLF' }
     else { Assert ($t -notmatch 'route-method|ip-win32' -and $t -notmatch "`r`n") 'macOS: без Windows-опцій, LF' }
 }
+$rebuildState = @{
+    Servers = @([ordered]@{ name = 'vpn-main'; port = '41663'; protocol = 'tcp'; certificate = 'OVPN-SRV-TEST' })
+    Certificates = @(
+        [ordered]@{ name = 'OVPN-SRV-TEST'; ca = 'TEST-CA'; 'common-name' = 'OVPN-SRV-TEST' },
+        [ordered]@{ name = 'TEST-CA'; 'common-name' = 'TEST-CA' },
+        [ordered]@{ name = 'OVPN-CL-TEST'; ca = 'TEST-CA'; 'common-name' = 'CL-TEST'; 'private-key' = 'true'; 'key-usage' = 'tls-client'; revoked = 'false'; expired = 'false' }
+    )
+    Secrets = @()
+}
+$rebuildP = @{
+    Year = 2099; SourceServer = 'vpn-main'; Port = 41663; VpnHost = 'vpn.example.com'; VpnHost2 = ''
+    Routes = $routes; KeyPass = 'Passkey-123'; ArchivePass = 'Archive-2099!'; ToolsDir = (Join-Path $root 'tools\7z')
+    AuthMode = 'radius'; CertName = 'OVPN-CL-TEST'; CertCn = 'CL-TEST'; Users = @()
+}
+$rebuildErrors = @(Test-OvpnProfileRebuildParams -State $rebuildState -P $rebuildP)
+Assert ($rebuildErrors.Count -eq 0) 'перегенерація приймає чинний сертифікат і той самий порт'
+$wrongPortP = @{} + $rebuildP; $wrongPortP.Port = 41664
+Assert ((Test-OvpnProfileRebuildParams -State $rebuildState -P $wrongPortP) -match 'має збігатися') 'перегенерація блокує порт, відмінний від наявного сервера'
+$rebuildPlan = Get-OvpnProfileRebuildPlan -State $rebuildState -P $rebuildP
+Assert (($rebuildPlan -join "`n") -match 'не створювати сертифікати.*сервери.*firewall') 'план перегенерації гарантує відсутність змін конфігурації роутера'
+$rebuildDir = Join-Path $OutDir 'profile-rebuild'
+$rebuildId = @{ Login = $null; CertName = 'OVPN-CL-TEST'; CertCn = 'CL-TEST'; Pem = @{ Cert = $clPem; Key = $keyPem }; X509 = (ConvertTo-X509 $clPem) }
+$artifactParams = @{
+    Year = 2099; VpnHost = 'vpn.example.com'; VpnHost2 = ''; Port = 41663; Routes = $routes
+    FriendlyName = 'VPN TEST'; Modern = $true; IncludeReadme = $false; DeleteOpen = $false
+    ToolsDir = (Join-Path $root 'tools\7z'); ArchivePass = $rebuildP.ArchivePass
+}
+$rebuiltFiles = @(Write-OvpnProfileArtifacts -P $artifactParams -Identities @($rebuildId) -CaPem $caPem `
+    -ServerCn 'OVPN-SRV-TEST' -Protocol 'tcp' -OutDir $rebuildDir)
+$rebuiltProfile = Get-Content (Join-Path $rebuildDir 'profiles\VPN-2099-Windows.ovpn') -Raw
+Assert ($rebuiltFiles.Count -eq 5 -and $rebuiltProfile -match 'cipher AES-256-GCM' -and $rebuiltProfile -notmatch 'BF-CBC') 'перегенерація створює профілі та три архіви з AES-256-GCM'
 $prev = Get-ChildItem -Path (Join-Path $root 'sample') -Filter *.ovpn -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($prev) { $info = Read-OvpnProfileInfo $prev.FullName; Assert ($info.Hosts.Count -ge 1 -and $info.Port -gt 0) "розбір $($prev.Name): хост, порт $($info.Port), маршрутів $($info.Routes.Count)" }
 $tmpProf = Join-Path $OutDir 'parse-test.ovpn'

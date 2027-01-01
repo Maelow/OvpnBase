@@ -141,6 +141,67 @@ function Get-OvpnContext {
     return $ctx
 }
 
+function Test-OvpnProfileRebuildParams {
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][hashtable]$P)
+    $e = New-Object System.Collections.Generic.List[string]
+    $src = Get-SourceServer $State $P.SourceServer
+    if (-not $src) { $e.Add('Не знайдено вибраний OpenVPN-сервер') }
+    elseif ([int]$src['port'] -ne $P.Port) { $e.Add("Порт профілю має збігатися з наявним сервером ($($src['port'])); цей режим сервер не створює і не змінює") }
+    if (-not $P.VpnHost -or $P.VpnHost -notmatch '^[A-Za-z0-9.-]+$') { $e.Add('Вкажіть коректний VPN-хост') }
+    if ($P.VpnHost2 -and $P.VpnHost2 -notmatch '^[A-Za-z0-9.-]+$') { $e.Add("Некоректний резервний хост: $($P.VpnHost2)") }
+    try { foreach ($r in $P.Routes) { [void](ConvertTo-OvpnRoute $r) } } catch { $e.Add($_.Exception.Message) }
+    if (@($P.Routes | Where-Object { $_.Trim() }).Count -eq 0) { $e.Add('Вкажіть хоча б один маршрут') }
+    if ($P.KeyPass.Length -lt 8 -or $P.KeyPass -match '["\s]') { $e.Add('Паскей ключа: мінімум 8 символів, без пробілів і лапок') }
+    if ($P.ArchivePass.Length -lt 8 -or $P.ArchivePass -match '["\s]') { $e.Add('Пароль архіву: мінімум 8 символів, без пробілів і лапок') }
+    if ($P.ArchivePass -eq $P.KeyPass) { $e.Add('Пароль архіву має відрізнятися від паскею ключа') }
+    if (-not (Test-Path -LiteralPath (Join-Path $P.ToolsDir '7z.exe'))) { $e.Add("Немає 7-Zip у $($P.ToolsDir)") }
+
+    $serverCert = if ($src) { Get-StateCert $State $src['certificate'] } else { $null }
+    $ca = if ($serverCert -and $serverCert['ca']) { Get-StateCert $State $serverCert['ca'] } else { $null }
+    if (-not $serverCert -or -not $ca) { $e.Add('Не знайдено серверний сертифікат або його CA') }
+    $ids = @(Get-OvpnIdentities -P $P)
+    if ($P.AuthMode -eq 'local') {
+        if ($ids.Count -eq 0) { $e.Add('Оберіть хоча б одного наявного користувача') }
+        if ($P.UserCertTpl -notmatch '\{user\}') { $e.Add('Шаблон імені сертифіката має містити {user}') }
+        foreach ($u in @($P.Users)) {
+            if ($u.IsNew) { $e.Add("Користувач '$($u.Name)' новий; цей режим працює лише з уже наявними користувачами") }
+            if ($u.Name -notmatch '^[A-Za-z0-9._@-]{1,64}$') { $e.Add("Некоректний логін '$($u.Name)'") }
+        }
+    } elseif ($P.CertName -notmatch '^[A-Za-z0-9_.-]+$' -or $P.CertCn -notmatch '^[A-Za-z0-9_.-]+$') {
+        $e.Add('Некоректне імʼя або CN клієнтського сертифіката')
+    }
+    foreach ($id in $ids) {
+        if ($id.CertName -notmatch '^[A-Za-z0-9_.@-]+$') { $e.Add("Некоректне ім'я сертифіката '$($id.CertName)'") }
+        $cert = Get-StateCert $State $id.CertName
+        if (-not $cert) { $e.Add("Не знайдено наявний сертифікат '$($id.CertName)'") }
+        elseif ($cert['ca'] -ne $ca['name'] -or -not (Test-RosTrue $cert['private-key']) -or $cert['key-usage'] -notmatch 'tls-client') {
+            $e.Add("Сертифікат '$($id.CertName)' не є чинним клієнтським сертифікатом цього CA з приватним ключем")
+        } elseif ((Test-RosTrue $cert['revoked']) -or (Test-RosTrue $cert['expired'])) {
+            $e.Add("Сертифікат '$($id.CertName)' відкликаний або прострочений")
+        } elseif ($cert['common-name'] -ne $id.CertCn) {
+            $e.Add("CN сертифіката '$($id.CertName)' не збігається з очікуваним '$($id.CertCn)'")
+        }
+        if ($P.AuthMode -eq 'local') {
+            $secret = $State.Secrets | Where-Object { $_['name'] -eq $id.Login } | Select-Object -First 1
+            if (-not $secret -or $secret['service'] -notin @('ovpn', 'any')) { $e.Add("Не знайдено наявного OVPN-користувача '$($id.Login)'") }
+        }
+    }
+    return $e.ToArray()
+}
+
+function Get-OvpnProfileRebuildPlan {
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][hashtable]$P)
+    $ids = @(Get-OvpnIdentities -P $P)
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add('ЛИШЕ ПРОФІЛІ ТА АРХІВИ — конфігурація роутера не змінюється:')
+    $L.Add("  • використати наявний підписаний клієнтський сертифікат: $(($ids | ForEach-Object { $_.CertName }) -join ', ')")
+    $L.Add("  • тимчасово експортувати сертифікати через API; тимчасові файли на роутері буде видалено")
+    $L.Add("  • створити Windows/macOS профілі для $($P.VpnHost)$(if ($P.VpnHost2) { ', ' + $P.VpnHost2 }) на порту $($P.Port)")
+    $L.Add("  • перезаписати профілі та архіви у $($P.OutDir)")
+    $L.Add('  • не створювати сертифікати, PPP-секрети, сервери, firewall-правила або scheduler')
+    return $L.ToArray()
+}
+
 function Get-NewDstPort {
     param([string]$Old, [int]$SrcPort, [int]$NewPort)
     $parts = New-Object System.Collections.Generic.List[string]
@@ -281,6 +342,55 @@ function Write-TextFile {
     param([string]$Path, [string]$Text, [switch]$Bom)
     $enc = New-Object System.Text.UTF8Encoding ([bool]$Bom)
     [System.IO.File]::WriteAllText($Path, $Text, $enc)
+}
+
+function Write-OvpnProfileArtifacts {
+    param(
+        [Parameter(Mandatory)][hashtable]$P,
+        [Parameter(Mandatory)][object[]]$Identities,
+        [Parameter(Mandatory)][string]$CaPem,
+        [Parameter(Mandatory)][string]$ServerCn,
+        [Parameter(Mandatory)][string]$Protocol,
+        [Parameter(Mandatory)][string]$OutDir
+    )
+    $files = New-Object System.Collections.Generic.List[string]
+    Set-OvpnStep profiles run
+    $hosts = @(@($P.VpnHost, $P.VpnHost2) | Where-Object { $_ })
+    foreach ($id in $Identities) {
+        $id.Dir = if ($id.Login) { Join-Path $OutDir "users\$($id.Login)" } else { $OutDir }
+        $id.ProfDir = Join-Path $id.Dir 'profiles'
+        New-Item -ItemType Directory -Force -Path $id.ProfDir | Out-Null
+        $id.Base = if ($id.Login) { "VPN-$($P.Year)-$($id.Login)" } else { "VPN-$($P.Year)" }
+        $id.Files = @{}
+        foreach ($pl in @('Windows', 'macOS')) {
+            $name = "$($id.Base)-$pl.ovpn"
+            $fname = if ($id.Login) { "$($P.FriendlyName) ($($id.Login))" } else { $P.FriendlyName }
+            $txt = New-OvpnProfileText -Platform $pl -Hosts $hosts -Port $P.Port -Protocol $Protocol -CaPem $CaPem -CertPem $id.Pem.Cert -KeyPem $id.Pem.Key `
+                -FriendlyName $fname -Routes $P.Routes -ServerCn $ServerCn -Modern $P.Modern
+            $path = Join-Path $id.ProfDir $name
+            Write-TextFile -Path $path -Text $txt
+            $id.Files[$pl] = @($path)
+            if ($P.IncludeReadme) {
+                $readme = Join-Path $id.ProfDir "README-$pl.txt"
+                Write-TextFile -Path $readme -Text (New-OvpnReadme -Platform $pl -ProfileName $name -Year $P.Year -PortalUrl $P.PortalUrl -ValidTo ("{0:yyyy-MM-dd}" -f $id.X509.NotAfter)) -Bom
+                $id.Files[$pl] += $readme
+            }
+        }
+    }
+    Set-OvpnStep profiles ok "$($Identities.Count * 2) профілів (Windows + macOS)"
+
+    Set-OvpnStep archives run
+    $sz = Get-SevenZip -ToolsDir $P.ToolsDir
+    foreach ($id in $Identities) {
+        $a1 = New-OvpnArchive -SevenZip $sz -Kind Sfx -OutFile (Join-Path $id.Dir "$($id.Base).exe") -Files $id.Files['Windows'] -WorkDir $id.ProfDir -Password $P.ArchivePass
+        $a2 = New-OvpnArchive -SevenZip $sz -Kind ZipAes -OutFile (Join-Path $id.Dir "$($id.Base)-macOS-AES.zip") -Files $id.Files['macOS'] -WorkDir $id.ProfDir -Password $P.ArchivePass
+        $a3 = New-OvpnArchive -SevenZip $sz -Kind ZipCrypto -OutFile (Join-Path $id.Dir "$($id.Base)-macOS.zip") -Files $id.Files['macOS'] -WorkDir $id.ProfDir -Password $P.ArchivePass
+        $files.Add($a1.FullName); $files.Add($a2.FullName); $files.Add($a3.FullName)
+        if ($P.DeleteOpen) { Remove-Item -LiteralPath $id.ProfDir -Recurse -Force }
+        else { $files.Add($id.Files['Windows'][0]); $files.Add($id.Files['macOS'][0]) }
+    }
+    if ($P.DeleteOpen) { Write-OvpnLog 'Незашифровані .ovpn видалено після пакування' }
+    return $files.ToArray()
 }
 
 function Invoke-OvpnBuild {
@@ -446,44 +556,8 @@ function Invoke-OvpnBuild {
         } else { Set-OvpnStep schedule skip }
     }
 
-    # 7. profiles
-    Set-OvpnStep profiles run
-    $hosts = @(@($P.VpnHost, $P.VpnHost2) | Where-Object { $_ })
-    foreach ($id in $ids) {
-        $id.Dir = if ($id.Login) { Join-Path $outDir "users\$($id.Login)" } else { $outDir }
-        $id.ProfDir = Join-Path $id.Dir 'profiles'
-        New-Item -ItemType Directory -Force -Path $id.ProfDir | Out-Null
-        $id.Base = if ($id.Login) { "VPN-$($P.Year)-$($id.Login)" } else { "VPN-$($P.Year)" }
-        $id.Files = @{}
-        foreach ($pl in @('Windows', 'macOS')) {
-            $name = "$($id.Base)-$pl.ovpn"
-            $fname = if ($id.Login) { "$($P.FriendlyName) ($($id.Login))" } else { $P.FriendlyName }
-            $txt = New-OvpnProfileText -Platform $pl -Hosts $hosts -Port $P.Port -Protocol $x.Protocol -CaPem $caPem -CertPem $id.Pem.Cert -KeyPem $id.Pem.Key `
-                -FriendlyName $fname -Routes $P.Routes -ServerCn $x.ServerCn -Modern $P.Modern
-            $path = Join-Path $id.ProfDir $name
-            Write-TextFile -Path $path -Text $txt
-            $id.Files[$pl] = @($path)
-            if ($P.IncludeReadme) {
-                $readme = Join-Path $id.ProfDir "README-$pl.txt"
-                Write-TextFile -Path $readme -Text (New-OvpnReadme -Platform $pl -ProfileName $name -Year $P.Year -PortalUrl $P.PortalUrl -ValidTo ("{0:yyyy-MM-dd}" -f $id.X509.NotAfter)) -Bom
-                $id.Files[$pl] += $readme
-            }
-        }
-    }
-    Set-OvpnStep profiles ok "$($ids.Count * 2) профілів (Windows + macOS)"
-
-    # 8. archives
-    Set-OvpnStep archives run
-    $sz = Get-SevenZip -ToolsDir $P.ToolsDir
-    foreach ($id in $ids) {
-        $a1 = New-OvpnArchive -SevenZip $sz -Kind Sfx -OutFile (Join-Path $id.Dir "$($id.Base).exe") -Files $id.Files['Windows'] -WorkDir $id.ProfDir -Password $P.ArchivePass
-        $a2 = New-OvpnArchive -SevenZip $sz -Kind ZipAes -OutFile (Join-Path $id.Dir "$($id.Base)-macOS-AES.zip") -Files $id.Files['macOS'] -WorkDir $id.ProfDir -Password $P.ArchivePass
-        $a3 = New-OvpnArchive -SevenZip $sz -Kind ZipCrypto -OutFile (Join-Path $id.Dir "$($id.Base)-macOS.zip") -Files $id.Files['macOS'] -WorkDir $id.ProfDir -Password $P.ArchivePass
-        $result.Files += @($a1.FullName, $a2.FullName, $a3.FullName)
-        if ($P.DeleteOpen) { Remove-Item -LiteralPath $id.ProfDir -Recurse -Force }
-        else { $result.Files += @($id.Files['Windows'][0], $id.Files['macOS'][0]) }
-    }
-    if ($P.DeleteOpen) { Write-OvpnLog 'Незашифровані профілі видалено' }
+    # 7-8. profiles + archives
+    $result.Files += Write-OvpnProfileArtifacts -P $P -Identities $ids -CaPem $caPem -ServerCn $x.ServerCn -Protocol $x.Protocol -OutDir $outDir
     if ($P.AuthMode -eq 'local' -and $P.SaveCredentials) {
         $csv = Join-Path $outDir 'users\credentials.csv'
         $lines = @('login;password;archive') + @($result.Credentials | Where-Object { $_.New } | ForEach-Object { "$($_.User);$($_.Password);VPN-$($P.Year)-$($_.User).exe" })
@@ -515,7 +589,7 @@ function Invoke-OvpnBuild {
         if ($sum) { $rep.Add("Перехід $($P.CutDate) $($P.CutTime): $sum") }
     }
     $rep.Add("Маршрути: $(($P.Routes | Where-Object { $_.Trim() }) -join ', ')")
-    $rep.Add("Профіль: $(if ($P.Modern) { 'сучасний (remote-cert-tls, verify-x509-name, data-ciphers, tls-version-min 1.2)' } else { 'сумісний з попереднім' })")
+    $rep.Add("Профіль: $(if ($P.Modern) { 'сучасний (remote-cert-tls, verify-x509-name, data-ciphers/cipher AES-256-GCM, tls-version-min 1.2)' } else { 'сумісний з попереднім' })")
     $rep.Add('Файли:')
     foreach ($f in $result.Files) { if (Test-Path -LiteralPath $f) { $rep.Add(("  {0}  {1:N0} байт" -f (Split-Path -Leaf $f), (Get-Item -LiteralPath $f).Length)) } }
     foreach ($w in $result.Warnings) { $rep.Add("Попередження: $w") }
@@ -525,6 +599,45 @@ function Invoke-OvpnBuild {
     $result.Files += $rp
     Set-OvpnStep report ok
     return $result
+}
+
+function Invoke-OvpnProfileRebuild {
+    param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][hashtable]$P)
+    Write-OvpnLog -Level STEP 'Перегенерація профілів та архівів на наявних сертифікатах'
+    $st = Get-RouterState -Connection $Connection -AllowList $P.AllowList
+    $errs = @(Test-OvpnProfileRebuildParams -State $st -P $P)
+    if ($errs.Count) { throw ("Параметри перегенерації не пройшли перевірку:`n - " + ($errs -join "`n - ")) }
+    $x = Get-OvpnContext $st $P
+    $ids = @(Get-OvpnIdentities -P $P)
+    Set-OvpnStep backup skip 'режим лише профілі/архіви'
+    Set-OvpnStep cert skip 'використовуються наявні сертифікати'
+    Set-OvpnStep export run
+    $caPem = (Export-RosCertificatePem -Connection $Connection -Name $x.CaName).Cert
+    foreach ($id in $ids) {
+        $id.Pem = Export-RosCertificatePem -Connection $Connection -Name $id.CertName -Passphrase $P.KeyPass
+    }
+    Set-OvpnStep export ok "$($ids.Count) наявних сертифікатів експортовано"
+
+    Set-OvpnStep verify run
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    foreach ($id in $ids) {
+        $checks = Test-OvpnCertificateLocal -CertPem $id.Pem.Cert -KeyPem $id.Pem.Key -CaPem $caPem -Passphrase $P.KeyPass -ExpectedCn $id.CertCn
+        $failed = @($checks | Where-Object { $_.Status -eq 'FAIL' })
+        if ($failed.Count) { throw "Сертифікат $($id.CertName) не пройшов перевірку: $($failed[0].Detail)" }
+        $id.X509 = ConvertTo-X509 $id.Pem.Cert
+        $id.Fingerprint = (($sha.ComputeHash($id.X509.RawData) | ForEach-Object { $_.ToString('X2') }) -join ':')
+    }
+    Set-OvpnStep verify ok "$($ids.Count) наявних сертифікатів перевірено"
+    Set-OvpnStep users skip 'дані користувачів не змінюються'
+    Set-OvpnStep server skip 'сервер не змінюється'
+    Set-OvpnStep firewall skip 'правила firewall не змінюються'
+    Set-OvpnStep schedule skip 'scheduler не змінюється'
+
+    New-Item -ItemType Directory -Force -Path $P.OutDir | Out-Null
+    $files = Write-OvpnProfileArtifacts -P $P -Identities $ids -CaPem $caPem -ServerCn $x.ServerCn -Protocol $x.Protocol -OutDir $P.OutDir
+    Set-OvpnStep archives ok "$($ids.Count * 3) архівів"
+    Set-OvpnStep report skip 'окремий звіт не створюється'
+    return @{ Files = $files; Fingerprint = $ids[0].Fingerprint; Certificate = $ids[0].CertName }
 }
 
 # ---------------------------------------------------------------- maintenance
@@ -554,5 +667,5 @@ function Remove-OvpnScheduler {
     [void](Invoke-Ros $Connection '/system/scheduler/remove' -Arguments ([ordered]@{ '.id' = $s['.id'] }))
 }
 
-Export-ModuleMember -Function Get-OvpnOldClientCerts, Get-CutoverSummary, Get-OvpnStepDefs, Get-OvpnIdentities, Expand-OvpnUserTpl, New-OvpnSecret, Test-OvpnParams, Get-OvpnBuildPlan, Invoke-OvpnBuild, Get-NewDstPort, Get-CutoverScript,
+Export-ModuleMember -Function Get-OvpnOldClientCerts, Get-CutoverSummary, Get-OvpnStepDefs, Get-OvpnIdentities, Expand-OvpnUserTpl, New-OvpnSecret, Test-OvpnParams, Test-OvpnProfileRebuildParams, Get-OvpnProfileRebuildPlan, Get-OvpnBuildPlan, Invoke-OvpnBuild, Invoke-OvpnProfileRebuild, Write-OvpnProfileArtifacts, Get-NewDstPort, Get-CutoverScript,
     Set-OvpnServerEnabled, Remove-OvpnPortFromAllowRule, Remove-OvpnScheduler
