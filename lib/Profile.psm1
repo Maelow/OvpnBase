@@ -69,6 +69,7 @@ function New-OvpnProfileText {
         if ($ServerCn) { $L.Add("verify-x509-name $ServerCn name") }
         $L.Add('tls-version-min 1.2')
         $L.Add('data-ciphers AES-256-GCM')
+        $L.Add('cipher AES-256-GCM')
         $L.Add('auth-user-pass')
         $L.Add('auth-nocache')
     } else {
